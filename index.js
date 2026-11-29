@@ -38,7 +38,8 @@
         context: { name: 'Context-Aware', icon: 'fa-compass', tooltip: 'Context-based suggestions', builtin: true },
         twist: { name: 'Plot Twist', icon: 'fa-shuffle', tooltip: 'Unexpected plot twists', builtin: true },
         character: { name: 'New Character', icon: 'fa-user-plus', tooltip: 'Introduce characters', builtin: true },
-        explicit: { name: 'Explicit', icon: 'fa-fire', tooltip: 'NSFW content', builtin: true, nsfw: true }
+        explicit: { name: 'Explicit', icon: 'fa-fire', tooltip: 'Grounded NSFW suggestions', builtin: true, nsfw: true },
+        hentai: { name: 'Hentai', icon: 'fa-fire-flame-curved', tooltip: 'Fantastical anime/hentai-logic NSFW suggestions', builtin: true, nsfw: true, relaxGrounding: true }
     };
 
     // Genre specific categories (Dropdown)
@@ -58,8 +59,8 @@
     // DEFAULT CATEGORY ICONS listed first so built-in styles always have their icon available
     const AVAILABLE_ICONS = [
         // ── Default icons used by built-in categories ──────────────────────
-        // Main: Context-Aware, Plot Twist, New Character, Explicit
-        'fa-compass', 'fa-shuffle', 'fa-user-plus', 'fa-fire',
+        // Main: Context-Aware, Plot Twist, New Character, Explicit, Hentai
+        'fa-compass', 'fa-shuffle', 'fa-user-plus', 'fa-fire', 'fa-fire-flame-curved',
         // Genre: Action, Comedy, Fantasy, Horror, Mystery, Noir, Romance, Sci-Fi, Thriller
         'fa-person-running', 'fa-masks-theater', 'fa-hat-wizard', 'fa-ghost',
         'fa-magnifying-glass', 'fa-user-secret', 'fa-heart', 'fa-rocket', 'fa-stopwatch',
@@ -71,7 +72,7 @@
         'fa-palette', 'fa-music', 'fa-film', 'fa-gamepad', 'fa-anchor',
         // ── Extra icons ──────────────────────────────────────────────────────
         'fa-scissors', 'fa-shield', 'fa-wand-magic', 'fa-eye', 'fa-brain',
-        'fa-tornado', 'fa-snowflake', 'fa-fire-flame-curved', 'fa-tree',
+        'fa-tornado', 'fa-snowflake', 'fa-tree',
         'fa-hand-fist', 'fa-hourglass-half', 'fa-spider', 'fa-cat',
         'fa-chess-queen', 'fa-staff-snake'
     ];
@@ -115,6 +116,7 @@
         insert_type_ooc: false,
         insert_type_director: false,
         show_explicit: false,
+        dismiss_hentai_ooc_hint: false,
         bar_font_size: 'default',  // 'small', 'default', 'large'
         bar_height: 'default',      // 'compact', 'default', 'max'
         bar_title_font: 'default',  // 'none' (hidden) | 'default' | 'crimson'|'georgia'|'merriweather'|'lora' (serif) | 'inter'|'nunito'|'poppins'|'roboto' (sans)
@@ -124,7 +126,7 @@
         include_description: true,  // Include character description in context
         include_worldinfo: false,   // Include World Info lorebook in context
         custom_styles: [],
-        time_skip_styles: [],       // style ids that have the time-skip variant enabled
+        time_skip_styles: [],       // legacy setting kept for compatibility
         hide_animated_bar: false,
         surprise_depth_min: 2,      // minimum messages away (used for random range or fixed min)
         surprise_depth_max: 6,      // maximum messages away (used for random range or fixed max)
@@ -150,7 +152,6 @@
     let barResizeObserver = null;
     let pendingMainApiRequest = null; // Main API request still running after a cancel
     let directorMode = 'single_scene'; // 'single_scene' or 'story_beats'
-    let timeSkipMode = false; // toolbar Time Skip toggle; runtime only, resets on reload and chat change
 
     // Suggestion cache
     let cachedSuggestions = {};
@@ -232,17 +233,16 @@
         return categories;
     }
 
-    function hasTimeSkipVariant(category) {
-        return !!settings.time_skip_styles?.includes(category);
-    }
-
-    /** True when at least one style shown in the bar has its time-skip variant enabled. */
-    function hasVisibleTimeSkipStyles() {
+    /** Ordered list of all styles currently visible (respecting show_explicit). */
+    function getVisibleStyleList() {
         const allCategories = getAllCategories();
-        return (settings.time_skip_styles || []).some(id => {
-            const cat = allCategories[id];
-            return cat && (!cat.nsfw || settings.show_explicit);
-        });
+        return [
+            ...Object.entries(MAIN_CATEGORIES),
+            ...Object.entries(GENRE_CATEGORIES).sort((a, b) => a[1].name.localeCompare(b[1].name)),
+        ]
+            .filter(([, cat]) => !cat.nsfw || settings.show_explicit)
+            .map(([key, cat]) => ({ id: key, name: cat.name, icon: allCategories[key]?.icon || cat.icon }))
+            .concat((settings.custom_styles || []).map(style => ({ id: style.id, name: style.name, icon: style.icon })));
     }
 
     function getSuggestionCacheKey(category, timeSkip) {
@@ -422,7 +422,7 @@
 
     function getVoiceRule() {
         if (getSuggestionVoice() === 'narrative') {
-            return 'Write each description as a direction to the storyteller about what should happen next, in plain third-person present tense (for example: "The guard notices the forged seal and blocks the gate."). It will be sent as an out-of-character instruction, so describe events and choices, not finished prose.';
+            return 'Write each description as a direction to the storyteller about what should happen next, in plain third-person present tense. Include {{user}}\'s actions, choices, or reactions alongside {{char}} and what happens in the scene (for example: "{{user}} reaches for the forged seal as the guard notices the mismatch and blocks the gate, forcing {{user}} to improvise."). It will be sent as an out-of-character instruction, so describe concrete beats for both {{user}} and the scene, not finished prose.';
         }
         return 'Write each description as {{user}}\'s next message: what {{user}} does, says, or notices, matching the person, tense, and style {{user}} has been using in their own messages. {{user}} may narrate small things around them to set up the idea (a sound, an arrival, something they find), but must not decide what other established characters say, feel, or choose.';
     }
@@ -436,18 +436,27 @@
     const CONTINUITY_RULES = `- Continue from the exact moment the last message ends. Each suggestion is a plausible next beat from there, not a later scene or a summary of a whole arc.
 - Anchor every suggestion in something specific from the recent messages: a person, object, place, line of dialogue, or unfinished action.`;
 
+    const FANTASTICAL_CONTINUITY_RULES = `- Continue from the exact moment the last message ends. Each suggestion is an immediate next beat from there, not a later scene or a summary of a whole arc.
+- Anchor every suggestion in something specific from the recent messages: a person, object, place, line of dialogue, or unfinished action.`;
+
     const TIME_SKIP_RULES = `- Each suggestion skips ahead in time from the current moment and opens a new scene where the skip ends. Begin every description with an explicit time marker (for example "Three days later," or "By the first snowfall,").
 - Vary the length of the skips across the suggestions, from a few hours to weeks or longer. Base each skip on something from the story that needs time to pass: a journey, healing, a deadline, a promised meeting, an unresolved thread.
 - You may briefly and neutrally summarize what happened during the gap, but do not decide how other established characters felt or what they chose.`;
 
-    function buildSuggestionSystemPrompt(stylePrompt, storyContext, timeSkip = false) {
+    function buildSuggestionSystemPrompt(stylePrompt, storyContext, timeSkip = false, { relaxGrounding = false } = {}) {
+        const continuity = timeSkip
+            ? TIME_SKIP_RULES
+            : (relaxGrounding ? FANTASTICAL_CONTINUITY_RULES : CONTINUITY_RULES);
+        const groundingRule = relaxGrounding
+            ? '- Keep the established characters and current scene as your starting point, but you may freely bend realism, heighten the tone, and introduce fantastical, supernatural, or anime-logic elements that are not yet in the context.'
+            : '- Stay consistent with established facts, the characters\' personalities and relationships, the setting, and the story\'s current tone. Only use world details that appear in the provided context.';
         const prompt = `You write suggestions for what could happen next in an ongoing roleplay story between {{user}} (the user) and {{char}}. {{user}} will choose one suggestion and send its description as their next message.
 
 ${stylePrompt.trim()}
 
 RULES:
-${timeSkip ? TIME_SKIP_RULES : CONTINUITY_RULES}
-- Stay consistent with established facts, the characters' personalities and relationships, the setting, and the story's current tone. Only use world details that appear in the provided context.
+${continuity}
+${groundingRule}
 - Make the suggestions clearly different from each other: vary who acts, what changes, and where the scene goes. Never write several versions of the same idea.
 - Use plain, specific language. Prefer a concrete action or an actual line of dialogue over mood, atmosphere, or abstract summary.
 - ${getVoiceRule()}
@@ -460,14 +469,17 @@ Put a line containing only --- between suggestions. No numbering, markdown, prea
         return substituteMacros(prompt, storyContext);
     }
 
-    function buildSurpriseSystemPrompt(stylePrompt, storyContext) {
+    function buildSurpriseSystemPrompt(stylePrompt, storyContext, { relaxGrounding = false } = {}) {
+        const groundingRule = relaxGrounding
+            ? '- Keep the established characters and current scene as your starting point, but you may freely bend realism, heighten the tone, and introduce fantastical, supernatural, or anime-logic elements.'
+            : '- Stay consistent with established facts, the characters, the setting, and the story\'s tone. Only use world details that appear in the provided context.';
         const prompt = `You secretly plan one upcoming development for an ongoing roleplay story between {{user}} (the user) and {{char}}. It will be given to the storytelling AI as a hidden instruction a few messages from now; the user will not see it in advance.
 
 ${stylePrompt.trim()}
 
 RULES:
 - It will be used a few messages from now, so tie it to something that will still matter then (a character, place, object, goal, or unresolved thread) rather than to the exact current moment.
-- Stay consistent with established facts, the characters, the setting, and the story's tone. Only use world details that appear in the provided context.
+${groundingRule}
 - Be specific and concrete: say what happens, not what mood it should create.
 - Tell the storyteller what to introduce. Do not write story prose and do not script {{user}}'s actions.
 
@@ -497,22 +509,111 @@ OUTPUT FORMAT: exactly one line and nothing else:
     }
 
     // ============================================================
-    // CONTEXT EXTRACTION
+    // CONTEXT EXTRACTION & REASONING STRIPPING
     // ============================================================
 
     const REASONING_TAGS = 'thought|think|thinking|reasoning|reason';
 
-    /** Remove reasoning/thinking blocks, including unclosed or orphaned tags. */
+    function escapeRegExp(str) {
+        return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+
+    /** Read SillyTavern's active reasoning prefix/suffix if configured (e.g. Gemma 4 or custom). */
+    function getConfiguredReasoningDelimiters() {
+        try {
+            const stContext = typeof SillyTavern !== 'undefined' ? SillyTavern.getContext?.() : null;
+            const reasoning = stContext?.powerUserSettings?.reasoning;
+            const prefix = typeof reasoning?.prefix === 'string' ? reasoning.prefix.trim() : '';
+            const suffix = typeof reasoning?.suffix === 'string' ? reasoning.suffix.trim() : '';
+            if (prefix && suffix) return { prefix, suffix };
+        } catch (_) { /* ignore */ }
+        return null;
+    }
+
+    /** Strip blocks delimited by arbitrary prefix/suffix markers, including orphaned or unclosed ones. */
+    function stripDelimitedReasoning(text, prefixPattern, suffixPattern) {
+        let out = text.replace(new RegExp(`${prefixPattern}[\\s\\S]*?${suffixPattern}`, 'gi'), '');
+        const closeRe = new RegExp(suffixPattern, 'i');
+        const closeMatch = out.match(closeRe);
+        if (closeMatch) {
+            out = out.slice(closeMatch.index + closeMatch[0].length);
+        }
+        out = out.replace(new RegExp(`${prefixPattern}[\\s\\S]*$`, 'i'), '');
+        return out;
+    }
+
+    /** Remove reasoning/thinking blocks (Gemma 4 channels, ST configured delimiters, XML tags). */
     function stripReasoning(text) {
         if (!text) return '';
-        let out = String(text)
-            .replace(new RegExp(`<(${REASONING_TAGS})\\b[^>]*>[\\s\\S]*?<\\/\\1>`, 'gi'), '');
-        // A closing tag with no opening tag: everything before it was reasoning
+        let out = String(text);
+
+        // 1. SillyTavern's user-configured reasoning prefix/suffix (if any)
+        const configured = getConfiguredReasoningDelimiters();
+        if (configured) {
+            out = stripDelimitedReasoning(
+                out,
+                escapeRegExp(configured.prefix),
+                escapeRegExp(configured.suffix),
+            );
+        }
+
+        // 2. Gemma 4 native channel delimiters: <|channel>thought\n ... <channel|>
+        out = out.replace(/<\|channel>\s*(?:thought|thinking|reasoning)\b[\s\S]*?<channel\|>/gi, '');
+        const orphanChannelClose = out.search(/<channel\|>/i);
+        if (orphanChannelClose !== -1) {
+            out = out.slice(orphanChannelClose + '<channel|>'.length);
+        }
+        // Unclosed Gemma 4 channel (including right after <|channel> arrives during streaming)
+        out = out.replace(/<\|channel>[\s\S]*$/i, '');
+
+        // 3. Pipe-wrapped reasoning tokens: <|thought|>...<|/thought|>, <|think|>...<|/think|>
+        out = out.replace(new RegExp(`<\\|(${REASONING_TAGS})\\|>[\\s\\S]*?<\\|/\\1\\|>`, 'gi'), '');
+        const orphanPipeClose = out.match(new RegExp(`<\\|/(${REASONING_TAGS})\\|>`, 'i'));
+        if (orphanPipeClose) {
+            out = out.slice(orphanPipeClose.index + orphanPipeClose[0].length);
+        }
+        out = out.replace(new RegExp(`<\\|(${REASONING_TAGS})\\|>[\\s\\S]*$`, 'i'), '');
+
+        // 4. Standard XML reasoning tags: <think>, <thought>, <thinking>, <reasoning>, <reason>
+        out = out.replace(new RegExp(`<(${REASONING_TAGS})\\b[^>]*>[\\s\\S]*?<\\/\\1>`, 'gi'), '');
         const orphanClose = out.search(new RegExp(`<\\/(${REASONING_TAGS})>`, 'i'));
         if (orphanClose !== -1) out = out.slice(out.indexOf('>', orphanClose) + 1);
-        // An opening tag with no closing tag: reasoning is unfinished or truncated
         out = out.replace(new RegExp(`<(${REASONING_TAGS})\\b[^>]*>[\\s\\S]*$`, 'i'), '');
-        return out.replace(new RegExp(`<\\/?(${REASONING_TAGS})\\s*\\/?>`, 'gi'), '').trim();
+
+        // 5. Clean up any stray reasoning control markers
+        out = out
+            .replace(/<\|channel>|<channel\|>|<\|think\|>/gi, '')
+            .replace(new RegExp(`<\\/?(${REASONING_TAGS})\\s*\\/?>`, 'gi'), '');
+
+        return out.trim();
+    }
+
+    /** True when the raw streamed buffer currently ends inside an unclosed reasoning block. */
+    function hasActiveReasoning(text) {
+        if (!text) return false;
+        let out = String(text);
+
+        const configured = getConfiguredReasoningDelimiters();
+        if (configured) {
+            const p = escapeRegExp(configured.prefix);
+            const s = escapeRegExp(configured.suffix);
+            const withoutComplete = out.replace(new RegExp(`${p}[\\s\\S]*?${s}`, 'gi'), '');
+            if (new RegExp(p, 'i').test(withoutComplete)) return true;
+        }
+
+        // Gemma 4 channel block still open
+        const withoutGemma = out.replace(/<\|channel>\s*(?:thought|thinking|reasoning)\b[\s\S]*?<channel\|>/gi, '');
+        if (/<\|channel>/i.test(withoutGemma)) return true;
+
+        // Pipe-wrapped block still open
+        const withoutPipe = out.replace(new RegExp(`<\\|(${REASONING_TAGS})\\|>[\\s\\S]*?<\\|/\\1\\|>`, 'gi'), '');
+        if (new RegExp(`<\\|(${REASONING_TAGS})\\|>`, 'i').test(withoutPipe)) return true;
+
+        // XML tag still open
+        const withoutXml = out.replace(new RegExp(`<(${REASONING_TAGS})\\b[^>]*>[\\s\\S]*?<\\/\\1>`, 'gi'), '');
+        if (new RegExp(`<(${REASONING_TAGS})\\b[^>]*>`, 'i').test(withoutXml)) return true;
+
+        return false;
     }
 
     function getCharacterNames(stContext) {
@@ -643,6 +744,9 @@ OUTPUT FORMAT: exactly one line and nothing else:
         if (settings.source === 'ollama') {
             const baseUrl = (settings.ollama_url || 'http://localhost:11434').replace(/\/$/, '');
             if (!settings.ollama_model) throw new Error('No Ollama model selected');
+            const numCtx = settings.reasoning_mode
+                ? Math.min(131072, Math.max(8192, maxTokens + 4096))
+                : 8192;
             const response = await fetch(`${baseUrl}/api/generate`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -651,7 +755,7 @@ OUTPUT FORMAT: exactly one line and nothing else:
                     system: systemPrompt,
                     prompt: userPrompt,
                     stream: false,
-                    options: { num_ctx: 8192, num_predict: maxTokens },
+                    options: { num_ctx: numCtx, num_predict: maxTokens },
                 }),
                 signal,
             });
@@ -777,7 +881,8 @@ OUTPUT FORMAT: exactly one line and nothing else:
             }
 
             const stylePrompt = await loadPrompt(category);
-            const systemPrompt = buildSuggestionSystemPrompt(stylePrompt, storyContext, timeSkip);
+            const relaxGrounding = !!getAllCategories()[category]?.relaxGrounding;
+            const systemPrompt = buildSuggestionSystemPrompt(stylePrompt, storyContext, timeSkip, { relaxGrounding });
             const { count, task } = buildSuggestionTask(category, customDirections, mode, timeSkip);
             const userPrompt = `[STORY CONTEXT]\n${buildContextBlock(storyContext)}\n\n[TASK]\n${task}`;
             const maxTokens = getSuggestionMaxTokens(count);
@@ -955,15 +1060,19 @@ OUTPUT FORMAT: exactly one line and nothing else:
         const allCategories = getAllCategories();
         const catName = escapeHtmlAttr(allCategories[category]?.name || category);
         const count = Math.max(1, Math.min(12, Number(slotCount) || 6));
+        const startThinking = !!settings.reasoning_mode;
         const cardsHtml = Array.from({ length: count }, (_, i) => {
             const isFirst = i === 0;
             const stateClass = isFirst ? 'pw_streaming_active' : 'pw_streaming_waiting';
-            const title = isFirst ? 'Streaming…' : `Suggestion ${i + 1}`;
-            const desc = isFirst ? 'First suggestion is being generated…' : (i === 1 ? 'Up next' : 'Waiting…');
+            const title = isFirst ? (startThinking ? 'Thinking…' : 'Streaming…') : `Suggestion ${i + 1}`;
+            const desc = isFirst
+                ? (startThinking ? 'Model is reasoning before writing suggestions…' : 'First suggestion is being generated…')
+                : (i === 1 ? 'Up next' : 'Waiting…');
+            const firstIcon = startThinking ? '<i class="fa-solid fa-brain"></i>' : '<i class="fa-solid fa-pen-nib"></i>';
             return `
                 <div class="pw_suggestion_card pw_streaming_slot ${stateClass}" data-slot="${i}" data-streaming="1">
                     <div class="pw_card_header">
-                        <span class="pw_card_emoji pw_streaming_icon">${isFirst ? '<i class="fa-solid fa-pen-nib"></i>' : `<span class="pw_slot_num">${i + 1}</span>`}</span>
+                        <span class="pw_card_emoji pw_streaming_icon">${isFirst ? firstIcon : `<span class="pw_slot_num">${i + 1}</span>`}</span>
                         <span class="pw_card_title">${title}</span>
                     </div>
                     <div class="pw_card_description pw_streaming_placeholder">${desc}</div>
@@ -971,9 +1080,9 @@ OUTPUT FORMAT: exactly one line and nothing else:
                 </div>`;
         }).join('');
         body.html(`
-            <div class="pw_status">
-                <i class="fa-solid fa-circle-notch pw_spin"></i>
-                <span>Streaming ${catName} suggestions...</span>
+            <div class="pw_status${startThinking ? ' pw_status_thinking' : ''}" data-cat-name="${catName}">
+                <i class="fa-solid ${startThinking ? 'fa-brain pw_thinking_pulse' : 'fa-circle-notch pw_spin'} pw_status_icon"></i>
+                <span class="pw_status_text">${startThinking ? `Thinking on ${catName} suggestions...` : `Streaming ${catName} suggestions...`}</span>
                 <div class="pw_status_actions">
                     <button class="pw_status_btn cancel pw_throb" id="pw_cancel_gen">
                         <i class="fa-solid fa-xmark"></i> Cancel
@@ -991,6 +1100,35 @@ OUTPUT FORMAT: exactly one line and nothing else:
         });
     }
 
+    function setStreamingThinkingState(outputContainer, thinking) {
+        const body = outputContainer || jQuery('#pw_modal_body');
+        const status = body.find('.pw_status');
+        if (!status.length) return;
+        const catName = status.attr('data-cat-name') || 'suggestions';
+        status.toggleClass('pw_status_thinking', thinking);
+        const icon = status.find('.pw_status_icon');
+        if (thinking) {
+            icon.removeClass('fa-circle-notch pw_spin').addClass('fa-brain pw_thinking_pulse');
+            status.find('.pw_status_text').text(`Thinking on ${catName} suggestions...`);
+        } else {
+            icon.removeClass('fa-brain pw_thinking_pulse').addClass('fa-circle-notch pw_spin');
+            status.find('.pw_status_text').text(`Streaming ${catName} suggestions...`);
+        }
+
+        const firstCard = body.find('#pw_streaming_grid .pw_streaming_active[data-slot="0"]');
+        if (firstCard.length && firstCard.find('.pw_card_description').hasClass('pw_streaming_placeholder')) {
+            if (thinking) {
+                firstCard.find('.pw_streaming_icon').html('<i class="fa-solid fa-brain"></i>');
+                firstCard.find('.pw_card_title').text('Thinking…');
+                firstCard.find('.pw_card_description').text('Model is reasoning before writing suggestions…');
+            } else {
+                firstCard.find('.pw_streaming_icon').html('<i class="fa-solid fa-pen-nib"></i>');
+                firstCard.find('.pw_card_title').text('Streaming…');
+                firstCard.find('.pw_card_description').text('First suggestion is being generated…');
+            }
+        }
+    }
+
     function updateStreamingCardContent(partialText, outputContainer) {
         const body = outputContainer || jQuery('#pw_modal_body');
         const grid = body.find('#pw_streaming_grid');
@@ -999,7 +1137,9 @@ OUTPUT FORMAT: exactly one line and nothing else:
         if (!card.length) return;
         // .text() escapes, so no sanitizing is needed here
         const text = String(partialText || '').replace(/<[^>]*>/g, '');
+        if (!text.trim()) return;
         const firstLine = text.split('\n')[0].trim() || '…';
+        card.find('.pw_streaming_icon').html('<i class="fa-solid fa-pen-nib"></i>');
         card.find('.pw_card_title').text(firstLine.substring(0, 100));
         card.find('.pw_card_description').text(text).removeClass('pw_streaming_placeholder');
     }
@@ -1054,7 +1194,7 @@ OUTPUT FORMAT: exactly one line and nothing else:
     }
 
     /** Read an SSE (OpenAI) or NDJSON (Ollama) byte stream and pass each text delta to onText. */
-    async function consumeByteStream(body, onText) {
+    async function consumeByteStream(body, onText, onThinking = null) {
         const reader = body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
@@ -1067,7 +1207,10 @@ OUTPUT FORMAT: exactly one line and nothing else:
             if (payload === '[DONE]') return;
             try {
                 const obj = JSON.parse(payload);
-                const text = obj.choices?.[0]?.delta?.content ?? obj.response ?? obj.message?.content;
+                const delta = obj.choices?.[0]?.delta;
+                const reasoning = delta?.reasoning_content ?? delta?.reasoning ?? obj.thinking ?? obj.message?.thinking;
+                if (reasoning && typeof onThinking === 'function') onThinking(reasoning);
+                const text = delta?.content ?? obj.response ?? obj.message?.content;
                 if (text) onText(text);
             } catch (_) { /* partial or non-JSON line */ }
         };
@@ -1088,6 +1231,8 @@ OUTPUT FORMAT: exactly one line and nothing else:
         const suggestionsArray = [];
         let contentBuffer = '';
         let processedBlockCount = 0;
+        let sawSeparateReasoning = false;
+        let currentlyThinking = !!settings.reasoning_mode;
 
         showStreamingState(outputContainer, category, maxSuggestions);
 
@@ -1097,11 +1242,30 @@ OUTPUT FORMAT: exactly one line and nothing else:
             if (suggestion) appendStreamingCardAsComplete(suggestion, outputContainer, suggestionsArray);
         };
 
+        const syncThinkingUi = (thinkingNow) => {
+            if (thinkingNow !== currentlyThinking) {
+                currentlyThinking = thinkingNow;
+                setStreamingThinkingState(outputContainer, currentlyThinking);
+            }
+        };
+
         const processBuffer = () => {
             const { completeBlocks, partial } = splitStreamBuffer(contentBuffer);
+            const hasVisible = completeBlocks.length > 0 || partial.length > 0;
+            const inlineThinking = hasActiveReasoning(contentBuffer);
+            if (inlineThinking || (!hasVisible && (sawSeparateReasoning || settings.reasoning_mode))) {
+                syncThinkingUi(true);
+            } else if (hasVisible) {
+                syncThinkingUi(false);
+            }
             completeBlocks.slice(processedBlockCount).forEach(addParsed);
             processedBlockCount = completeBlocks.length;
-            updateStreamingCardContent(partial, outputContainer);
+            if (partial) updateStreamingCardContent(partial, outputContainer);
+        };
+
+        const markThinking = () => {
+            sawSeparateReasoning = true;
+            if (!stripReasoning(contentBuffer)) syncThinkingUi(true);
         };
 
         const appendText = (text) => {
@@ -1133,6 +1297,8 @@ OUTPUT FORMAT: exactly one line and nothing else:
                 } else if (response && typeof response[Symbol.asyncIterator] === 'function') {
                     for await (const chunk of response) {
                         if (signal.aborted) break;
+                        const chunkReasoning = chunk?.state?.reasoning || chunk?.reasoning || '';
+                        if (chunkReasoning) markThinking();
                         if (typeof chunk?.text === 'string') {
                             // SillyTavern yields the cumulative text so far
                             contentBuffer = chunk.text;
@@ -1142,7 +1308,7 @@ OUTPUT FORMAT: exactly one line and nothing else:
                         }
                     }
                 } else if (response?.body?.getReader) {
-                    await consumeByteStream(response.body, appendText);
+                    await consumeByteStream(response.body, appendText, markThinking);
                 } else {
                     throw new Error('Connection profile did not return a stream');
                 }
@@ -1152,13 +1318,16 @@ OUTPUT FORMAT: exactly one line and nothing else:
                 let payload;
                 if (source === 'ollama') {
                     if (!settings.ollama_model) throw new Error('No Ollama model selected');
+                    const numCtx = settings.reasoning_mode
+                        ? Math.min(131072, Math.max(8192, maxTokens + 4096))
+                        : 8192;
                     url = `${(settings.ollama_url || 'http://localhost:11434').replace(/\/$/, '')}/api/generate`;
                     payload = {
                         model: settings.ollama_model,
                         system: systemPrompt,
                         prompt: userPrompt,
                         stream: true,
-                        options: { num_ctx: 8192, num_predict: maxTokens },
+                        options: { num_ctx: numCtx, num_predict: maxTokens },
                     };
                 } else {
                     url = `${(settings.openai_url || 'http://localhost:1234/v1').replace(/\/$/, '')}/chat/completions`;
@@ -1173,7 +1342,7 @@ OUTPUT FORMAT: exactly one line and nothing else:
                 }
                 const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload), signal });
                 if (!response.ok) throw new Error(`${source === 'ollama' ? 'Ollama API' : 'API'} error: ${response.status}`);
-                await consumeByteStream(response.body, appendText);
+                await consumeByteStream(response.body, appendText, markThinking);
             }
         } finally {
             // Parse whatever is left, including the final block without a trailing ---
@@ -1209,23 +1378,10 @@ OUTPUT FORMAT: exactly one line and nothing else:
         }
 
         const allCategories = getAllCategories();
+        const visibleStyles = getVisibleStyleList();
 
-        // Time Skip mode: styles without the variant are dimmed and blocked while it's on
-        const showTimeSkipBtn = hasVisibleTimeSkipStyles();
-        if (!showTimeSkipBtn) timeSkipMode = false;
-        const isTimeSkipBlocked = key => timeSkipMode && !hasTimeSkipVariant(key);
-        const blockedClass = key => isTimeSkipBlocked(key) ? ' pw_timeskip_blocked' : '';
-        const disabledAttr = key => isTimeSkipBlocked(key) ? ' disabled' : '';
-
-        // 4. Surprise Dropdown (built first so it can be inserted right after Director)
-        const surpriseStyles = [
-            ...Object.entries(MAIN_CATEGORIES),
-            ...Object.entries(GENRE_CATEGORIES).sort((a, b) => a[1].name.localeCompare(b[1].name)),
-        ]
-            .filter(([, cat]) => !cat.nsfw || settings.show_explicit)
-            .map(([key, cat]) => ({ id: key, name: cat.name, icon: allCategories[key]?.icon || cat.icon }))
-            .concat((settings.custom_styles || []).map(style => ({ id: style.id, name: style.name, icon: style.icon })));
-        const surpriseItems = surpriseStyles.map(style => `
+        // Surprise Dropdown (built first so it can be inserted right after Director)
+        const surpriseItems = visibleStyles.map(style => `
                 <button class="pw_dropdown_item pw_surprise_item" data-surprise-category="${esc(style.id)}">
                     <i class="fa-solid ${esc(style.icon)}"></i>
                     <span>${esc(style.name)}</span>
@@ -1261,7 +1417,28 @@ OUTPUT FORMAT: exactly one line and nothing else:
                 </div>
             </div>`;
 
-        // 1. Built-in Buttons — Director first, then Surprise Me, then main categories
+        // Time Skip Dropdown (always available on the right side of the bar)
+        const timeSkipItems = visibleStyles.map(style => `
+                <button class="pw_dropdown_item pw_timeskip_item" data-timeskip-category="${esc(style.id)}">
+                    <i class="fa-solid ${esc(style.icon)}"></i>
+                    <span>${esc(style.name)}</span>
+                </button>`).join('');
+
+        const timeSkipDropdownHtml = `
+            <div class="pw_dropdown_container pw_timeskip_container">
+                <button class="pw_dropdown_btn pw_timeskip_btn" id="pw_bar_timeskip" data-name="Time Skip" title="Time Skip: pick a style to jump ahead in time">
+                    <i class="fa-solid fa-hourglass-half"></i>
+                </button>
+                <div class="pw_dropdown_menu pw_timeskip_menu">
+                    <div class="pw_timeskip_menu_header">
+                        <i class="fa-solid fa-hourglass-half"></i> Time Skip
+                        <span class="pw_setting_tooltip_icon" title="Pick any style to generate suggestions that jump ahead in time and open a new scene where the skip ends.">?</span>
+                    </div>
+                    ${timeSkipItems}
+                </div>
+            </div>`;
+
+        // 1. Built-in Buttons — Director first, then Surprise Me, Premise, main categories, Explicit dropdown
         let builtinButtonsHtml = '';
 
         // Director Button (Special)
@@ -1289,15 +1466,22 @@ OUTPUT FORMAT: exactly one line and nothing else:
                 ${pinnedPremise ? '<span class="pw_surprise_active_dot"></span>' : ''}
             </button>`;
 
-        // Main Categories (Context, Twist, Character, Explicit)
+        // Main Categories (non-NSFW as direct buttons; NSFW grouped into Explicit dropdown)
         let categoryOptionsHtml = '<option value="director">Director Mode</option><option value="premise">Premise</option>';
+        const explicitEntries = [];
 
         for (const [key, cat] of Object.entries(MAIN_CATEGORIES)) {
-            if (cat.nsfw && !settings.show_explicit) continue;
+            if (cat.nsfw) {
+                if (settings.show_explicit) {
+                    explicitEntries.push([key, cat]);
+                    categoryOptionsHtml += `<option value="${key}">${cat.name}</option>`;
+                }
+                continue;
+            }
             const bIcon = allCategories[key]?.icon || cat.icon;
 
             const btnHtml = `
-                <button class="pw_cat_btn${blockedClass(key)}"
+                <button class="pw_cat_btn"
                         data-category="${key}"
                         data-name="${cat.name}"
                         title="${cat.name}: ${cat.tooltip}">
@@ -1305,7 +1489,32 @@ OUTPUT FORMAT: exactly one line and nothing else:
                 </button>`;
 
             builtinButtonsHtml += btnHtml;
-            categoryOptionsHtml += `<option value="${key}"${disabledAttr(key)}>${cat.name}</option>`;
+            categoryOptionsHtml += `<option value="${key}">${cat.name}</option>`;
+        }
+
+        // Explicit Dropdown (Explicit + Hentai) when Show Explicit is enabled
+        if (explicitEntries.length) {
+            const explicitItems = explicitEntries.map(([key, cat]) => {
+                const eIcon = allCategories[key]?.icon || cat.icon;
+                return `
+                    <button class="pw_dropdown_item pw_explicit_item" data-category="${key}" title="${esc(cat.tooltip)}">
+                        <i class="fa-solid ${esc(eIcon)}"></i>
+                        <span>${esc(cat.name)}</span>
+                    </button>`;
+            }).join('');
+            const explicitTriggerIcon = allCategories.explicit?.icon || 'fa-fire';
+            builtinButtonsHtml += `
+                <div class="pw_dropdown_container pw_explicit_container">
+                    <button class="pw_dropdown_btn pw_explicit_btn" data-name="Explicit (NSFW)" title="Explicit (NSFW) styles">
+                        <i class="fa-solid ${esc(explicitTriggerIcon)}"></i>
+                    </button>
+                    <div class="pw_dropdown_menu pw_explicit_menu">
+                        <div class="pw_explicit_menu_header">
+                            <i class="fa-solid fa-fire"></i> Explicit (NSFW)
+                        </div>
+                        ${explicitItems}
+                    </div>
+                </div>`;
         }
 
         // 2. Custom Styles (Combined Dropdown)
@@ -1314,12 +1523,12 @@ OUTPUT FORMAT: exactly one line and nothing else:
             let customItems = '';
             for (const style of settings.custom_styles) {
                 customItems += `
-                    <button class="pw_dropdown_item${blockedClass(style.id)}" data-category="${style.id}">
+                    <button class="pw_dropdown_item" data-category="${style.id}">
                         <i class="fa-solid ${style.icon}"></i>
                         <span>${esc(style.name)}</span>
                     </button>`;
                 // Also add to the mobile/fallback select
-                categoryOptionsHtml += `<option value="${style.id}"${disabledAttr(style.id)}>${esc(style.name)}</option>`;
+                categoryOptionsHtml += `<option value="${style.id}">${esc(style.name)}</option>`;
             }
 
             customDropdownHtml = `
@@ -1343,12 +1552,12 @@ OUTPUT FORMAT: exactly one line and nothing else:
             if (cat.nsfw && !settings.show_explicit) continue;
             const gIcon = allCategories[key]?.icon || cat.icon;
             genreItems += `
-                <button class="pw_dropdown_item${blockedClass(key)}" data-category="${key}">
+                <button class="pw_dropdown_item" data-category="${key}">
                     <i class="fa-solid ${gIcon}"></i>
                     <span>${cat.name}</span>
                 </button>`;
 
-            categoryOptionsHtml += `<option value="${key}"${disabledAttr(key)}>${cat.name}</option>`;
+            categoryOptionsHtml += `<option value="${key}">${cat.name}</option>`;
             hasVisibleGenres = true;
         }
 
@@ -1383,18 +1592,16 @@ OUTPUT FORMAT: exactly one line and nothing else:
             <select class="pw_category_dropdown" title="Select a suggestion style">
                 <option value="" disabled selected>Style...</option>
                 ${categoryOptionsHtml}
+                <optgroup label="Time Skip">
+                    ${visibleStyles.map(style => `<option value="timeskip:${esc(style.id)}">${esc(style.name)}</option>`).join('')}
+                </optgroup>
                 <optgroup label="Surprise Me">
-                    ${surpriseStyles.map(style => `<option value="surprise:${esc(style.id)}">${esc(style.name)}</option>`).join('')}
+                    ${visibleStyles.map(style => `<option value="surprise:${esc(style.id)}">${esc(style.name)}</option>`).join('')}
                 </optgroup>
             </select>
             <div class="pw_bar_right">
                 <span class="pw_hover_label" id="pw_hover_label"></span>
-                ${showTimeSkipBtn ? `<button class="pw_icon_btn pw_timeskip_btn${timeSkipMode ? ' active' : ''}" id="pw_bar_timeskip"
-                        data-name="${timeSkipMode ? 'Time Skip: On' : 'Time Skip: Off'}"
-                        title="Time Skip: ${timeSkipMode ? 'on. Suggestions jump ahead in time. Click to turn off.' : 'off. Click to make suggestions jump ahead in time.'}"
-                        aria-pressed="${timeSkipMode}">
-                    <i class="fa-solid fa-hourglass-half"></i>
-                </button>` : ''}
+                ${timeSkipDropdownHtml}
                 <button class="pw_icon_btn" id="pw_bar_settings" title="Pathweaver Settings">
                     <i class="fa-solid fa-gear"></i>
                 </button>
@@ -1456,7 +1663,7 @@ OUTPUT FORMAT: exactly one line and nothing else:
                 showPremiseModal();
                 return;
             }
-            openStyleFromBar(category);
+            openSuggestionsModal(category, false);
         });
 
         // 2. Dropdown Toggles
@@ -1490,7 +1697,7 @@ OUTPUT FORMAT: exactly one line and nothing else:
             jQuery('.pw_dropdown_btn').removeClass('active');
 
             if (category) {
-                openStyleFromBar(category);
+                openSuggestionsModal(category, false);
             }
         });
 
@@ -1509,35 +1716,31 @@ OUTPUT FORMAT: exactly one line and nothing else:
             if (category) {
                 if (category.startsWith('surprise:')) {
                     showSurpriseModal(category.slice('surprise:'.length));
+                } else if (category.startsWith('timeskip:')) {
+                    openSuggestionsModal(category.slice('timeskip:'.length), true);
                 } else if (category === 'director') {
                     showDirectorModal();
                 } else if (category === 'premise') {
                     showPremiseModal();
                 } else {
-                    openStyleFromBar(category);
+                    openSuggestionsModal(category, false);
                 }
                 this.selectedIndex = 0; // Reset
             }
         });
 
         // 7. Hover Labels (Delegated)
-        jQuery(document).on(`mouseenter${eventNs}`, '.pw_cat_btn, .pw_dropdown_btn, .pw_timeskip_btn', function () {
+        jQuery(document).on(`mouseenter${eventNs}`, '.pw_cat_btn, .pw_dropdown_btn', function () {
             const name = jQuery(this).data('name');
             if (name) {
                 jQuery('#pw_hover_label').text(name).addClass('visible');
             }
-        }).on(`mouseleave${eventNs}`, '.pw_cat_btn, .pw_dropdown_btn, .pw_timeskip_btn', function () {
+        }).on(`mouseleave${eventNs}`, '.pw_cat_btn, .pw_dropdown_btn', function () {
             jQuery('#pw_hover_label').removeClass('visible');
         });
 
         // 6. Settings & Minimize
         jQuery(document).on(`click${eventNs}`, '#pw_bar_settings', openSettingsModal);
-
-        jQuery(document).on(`click${eventNs}`, '#pw_bar_timeskip', function () {
-            timeSkipMode = !timeSkipMode;
-            createActionBar();
-            showToast(timeSkipMode ? 'Time Skip on' : 'Time Skip off');
-        });
 
         jQuery(document).on(`click${eventNs} touchend${eventNs}`, '#pw_minimize_bar', function (e) {
             // touchend: prevent the double-fire from the subsequent synthetic click
@@ -1547,7 +1750,21 @@ OUTPUT FORMAT: exactly one line and nothing else:
             createActionBar();
         });
 
-        // 8. Surprise items
+        // 8. Time Skip items
+        jQuery(document).on('click.pw_action_bar_events touchend.pw_action_bar_events', '.pw_timeskip_item', function (e) {
+            e.stopPropagation();
+            if (e.type === 'touchend') e.preventDefault();
+
+            const category = jQuery(this).data('timeskip-category');
+            jQuery('.pw_dropdown_menu').removeClass('show');
+            jQuery('.pw_dropdown_btn').removeClass('active');
+
+            if (category) {
+                openSuggestionsModal(category, true);
+            }
+        });
+
+        // 9. Surprise items
         jQuery(document).on('click.pw_action_bar_events touchend.pw_action_bar_events', '.pw_surprise_item', function (e) {
             e.stopPropagation();
             if (e.type === 'touchend') e.preventDefault();
@@ -1561,7 +1778,7 @@ OUTPUT FORMAT: exactly one line and nothing else:
             }
         });
 
-        // 9. Clear surprise button
+        // 10. Clear surprise button
         jQuery(document).on('click.pw_action_bar_events', '#pw_surprise_clear', function (e) {
             e.stopPropagation();
             clearAllSurprises();
@@ -1877,12 +2094,16 @@ OUTPUT FORMAT: exactly one line and nothing else:
                         <span id="pw_modal_title_text">Story Directions</span>
                     </h3>
                     <div class="pw_modal_actions">
+                        <button class="pw_header_btn pw_modal_timeskip_btn" id="pw_modal_timeskip_btn" title="Switch between normal and time-skip suggestions" aria-pressed="false">
+                            <i class="fa-solid fa-hourglass-half"></i> Time Skip
+                        </button>
                         <button class="pw_header_btn" id="pw_refresh_btn" title="Generate new suggestions">
                             <i class="fa-solid fa-rotate"></i> Refresh
                         </button>
                         <button class="pw_modal_close" id="pw_close_suggestions">&times;</button>
                     </div>
                 </div>
+                <div class="pw_modal_hint_banner" id="pw_modal_hint_banner" style="display:none;"></div>
                 <div class="pw_modal_body" id="pw_modal_body"></div>
             </div>
         </div>`;
@@ -1894,6 +2115,19 @@ OUTPUT FORMAT: exactly one line and nothing else:
         jQuery('#pw_refresh_btn').on('click', () => {
             const category = suggestionsModal.data('category');
             if (category) generateSuggestions(category, true, null, 'single_scene', null, !!suggestionsModal.data('timeSkip'));
+        });
+
+        jQuery('#pw_modal_timeskip_btn').on('click', () => {
+            const category = suggestionsModal.data('category');
+            if (!category || category === 'director') return;
+            if (isGenerating) {
+                showToast('Wait for the current request to finish or cancel it first.', 'warning');
+                return;
+            }
+            const nextTimeSkip = !suggestionsModal.data('timeSkip');
+            suggestionsModal.data('timeSkip', nextTimeSkip);
+            updateSuggestionsModalHeader(category, nextTimeSkip);
+            generateSuggestions(category, false, null, 'single_scene', null, nextTimeSkip);
         });
 
         suggestionsModal.on('click', (e) => {
@@ -1915,31 +2149,79 @@ OUTPUT FORMAT: exactly one line and nothing else:
         });
     }
 
-    /** Opens a style clicked in the bar, honoring the Time Skip toggle. */
-    function openStyleFromBar(category) {
-        if (timeSkipMode && !hasTimeSkipVariant(category)) {
-            const name = getAllCategories()[category]?.name || category;
-            showToast(`Time skip isn't enabled for ${name} (edit the style to turn it on)`, 'warning');
-            return;
-        }
-        openSuggestionsModal(category, timeSkipMode);
-    }
-
-    function openSuggestionsModal(category, timeSkip = false) {
-        createSuggestionsModal();
-
+    function updateSuggestionsModalHeader(category, timeSkip) {
         const allCategories = getAllCategories();
         let catInfo = allCategories[category];
-
         if (category === 'director') {
             catInfo = { name: 'Director Instructions', icon: 'fa-clapperboard' };
         }
-
         const title = catInfo?.name || 'Story Directions';
         jQuery('#pw_modal_title_text').text(timeSkip ? `${title} · Time Skip` : title);
         jQuery('#pw_suggestions_modal .pw_modal_title i')
             .removeClass()
             .addClass(`fa-solid ${timeSkip ? 'fa-hourglass-half' : (catInfo?.icon || 'fa-compass')}`);
+        const tsBtn = jQuery('#pw_modal_timeskip_btn');
+        tsBtn.toggle(category !== 'director')
+            .toggleClass('active', !!timeSkip)
+            .attr('aria-pressed', String(!!timeSkip))
+            .attr('title', timeSkip
+                ? 'Time Skip is on. Click to switch back to normal suggestions.'
+                : 'Switch to time-skip suggestions for this style.');
+    }
+
+    function updateSuggestionsHintBanner(category) {
+        const banner = jQuery('#pw_modal_hint_banner');
+        if (!banner.length) return;
+
+        const showHentaiHint = category === 'hentai'
+            && getSuggestionVoice() !== 'narrative'
+            && !settings.dismiss_hentai_ooc_hint;
+
+        if (!showHentaiHint) {
+            banner.hide().empty();
+            return;
+        }
+
+        banner.html(`
+            <div class="pw_hint_banner_content">
+                <i class="fa-solid fa-circle-info pw_hint_banner_icon"></i>
+                <span>Tip: <strong>Hentai</strong> suggestions work best with <strong>[OOC: ]</strong> or <strong>[Director: ]</strong> Insert Type enabled so the model can direct the whole scene.</span>
+            </div>
+            <div class="pw_hint_banner_actions">
+                <button type="button" class="pw_hint_banner_btn" data-enable-wrapper="ooc">Enable [OOC:]</button>
+                <button type="button" class="pw_hint_banner_btn" data-enable-wrapper="director">Enable [Director:]</button>
+                <button type="button" class="pw_hint_banner_dismiss" title="Dismiss tip" aria-label="Dismiss tip">&times;</button>
+            </div>
+        `).show();
+
+        banner.find('[data-enable-wrapper]').off('click').on('click', function () {
+            const which = jQuery(this).data('enable-wrapper');
+            settings.insert_type_enabled = true;
+            settings.insert_type_ooc = which === 'ooc';
+            settings.insert_type_director = which === 'director';
+            saveSettings();
+            syncSettingsToPanel();
+            syncSettingsToModal();
+            banner.hide().empty();
+            showToast(`Enabled [${which === 'ooc' ? 'OOC' : 'Director'}: ] wrapper.`);
+            if (!isGenerating && suggestionsModal?.hasClass('active')) {
+                const activeCat = suggestionsModal.data('category');
+                const activeTs = !!suggestionsModal.data('timeSkip');
+                if (activeCat) generateSuggestions(activeCat, true, null, 'single_scene', null, activeTs);
+            }
+        });
+
+        banner.find('.pw_hint_banner_dismiss').off('click').on('click', function () {
+            settings.dismiss_hentai_ooc_hint = true;
+            SillyTavern.getContext().saveSettingsDebounced();
+            banner.hide().empty();
+        });
+    }
+
+    function openSuggestionsModal(category, timeSkip = false) {
+        createSuggestionsModal();
+        updateSuggestionsModalHeader(category, timeSkip);
+        updateSuggestionsHintBanner(category);
 
         suggestionsModal.data('category', category);
         suggestionsModal.data('timeSkip', timeSkip);
@@ -1958,7 +2240,10 @@ OUTPUT FORMAT: exactly one line and nothing else:
         const body = outputContainer || jQuery('#pw_modal_body');
         const allCategories = getAllCategories();
         const catName = allCategories[category]?.name || category;
-        const msg = customMessage || `Generating ${catName} suggestions...`;
+        const isReasoning = !!settings.reasoning_mode;
+        const msg = customMessage
+            ? (isReasoning ? `Thinking & ${customMessage.charAt(0).toLowerCase()}${customMessage.slice(1)}` : customMessage)
+            : (isReasoning ? `Thinking on ${catName} suggestions...` : `Generating ${catName} suggestions...`);
 
         let skeletons = '';
         for (let i = 0; i < Math.min(6, settings.suggestions_count); i++) {
@@ -1972,9 +2257,9 @@ OUTPUT FORMAT: exactly one line and nothing else:
         }
 
         body.html(`
-            <div class="pw_status">
-                <i class="fa-solid fa-circle-notch pw_spin"></i>
-                <span>${msg}</span>
+            <div class="pw_status${isReasoning ? ' pw_status_thinking' : ''}">
+                <i class="fa-solid ${isReasoning ? 'fa-brain pw_thinking_pulse' : 'fa-circle-notch pw_spin'}"></i>
+                <span>${esc(msg)}</span>
                 <div class="pw_status_actions">
                     <button class="pw_status_btn cancel pw_throb" id="pw_cancel_gen">
                         <i class="fa-solid fa-xmark"></i> Cancel
@@ -2261,7 +2546,7 @@ OUTPUT FORMAT: exactly one line and nothing else:
                                 <div class="pw_toggle ${settings.reasoning_mode ? 'active' : ''}" data-setting="reasoning_mode"></div>
                             </div>
                             <p class="pw_setting_hint">
-                                Enable for reasoning models (DeepSeek, etc.). Increases max tokens and properly handles thinking tags.
+                                Enable for reasoning models (DeepSeek, Gemma 4, etc.). Increases max tokens, shows a thinking indicator, and strips thinking tags.
                             </p>
                             
                             <div id="pw_modal_max_tokens_row" class="pw_setting_row" style="${settings.reasoning_mode ? 'display: flex' : 'display: none'}; margin-top: 8px;">
@@ -2502,7 +2787,10 @@ OUTPUT FORMAT: exactly one line and nothing else:
             if (setting === 'enabled') {
                 createActionBar();
             }
-            if (setting === 'show_explicit') createActionBar();
+            if (setting === 'show_explicit') {
+                createActionBar();
+                refreshPremiseModalOptions();
+            }
             if (setting === 'hide_animated_bar') {
                 jQuery('.pw_action_bar').toggleClass('pw_hide_animated_bar', settings.hide_animated_bar);
             }
@@ -2794,13 +3082,6 @@ Suggest developments that [describe the kind of turn you want]. Build them from 
                                             </div>
                                         </div>
                                     </div>
-                                    <div class="pw_editor_row">
-                                        <label for="pw_edit_timeskip">Time Skip</label>
-                                        <label class="pw_timeskip_check">
-                                            <input type="checkbox" id="pw_edit_timeskip">
-                                            <span>Time-skip variant <span class="pw_setting_tooltip_icon" title="Adds a time-skip version of this style. Turn on Time Skip (the hourglass in the Pathweaver bar) and click this style to get suggestions that jump ahead in time.">?</span></span>
-                                        </label>
-                                    </div>
                                     <div class="pw_editor_row" style="flex-direction: column; align-items: flex-start; flex: 1;">
                                         <label style="margin-bottom: 4px;">Style Prompt</label>
                                         <p class="pw_setting_hint" style="margin: 0 0 8px 0; padding-left: 0;">Describe only what this style should focus on. Pathweaver adds the shared rules and the output format automatically.</p>
@@ -2952,10 +3233,11 @@ Suggest developments that [describe the kind of turn you want]. Build them from 
             openEditorView(null, true);
         });
 
-        // Edit style from list
-        jQuery('#pw_style_list').on('click', '.pw_edit_style_btn', function (e) {
+        // Edit style from list (click anywhere on row except delete button)
+        jQuery('#pw_style_list').on('click', '.pw_style_item', function (e) {
+            if (jQuery(e.target).closest('.pw_delete_style_btn').length) return;
             e.stopPropagation();
-            const item = jQuery(this).closest('.pw_style_item');
+            const item = jQuery(this);
             const styleId = item.data('style-id');
             const isBuiltin = String(item.data('builtin')) === 'true';
             openEditorView(styleId, false, isBuiltin);
@@ -3148,7 +3430,6 @@ Suggest developments that [describe the kind of turn you want]. Build them from 
             setIconDropdown('fa-star');
             promptArea.val(defaultTemplate);
             deleteBtn.hide();
-            jQuery('#pw_edit_timeskip').prop('checked', false);
         } else if (isBuiltin) {
             // Editing built-in style
             const allCats = getAllCategories();
@@ -3167,7 +3448,6 @@ Suggest developments that [describe the kind of turn you want]. Build them from 
             }
             promptArea.val(prompt);
             deleteBtn.hide();
-            jQuery('#pw_edit_timeskip').prop('checked', hasTimeSkipVariant(styleId));
         } else {
             // Editing custom style
             const style = settings.custom_styles.find(s => s.id === styleId);
@@ -3179,7 +3459,6 @@ Suggest developments that [describe the kind of turn you want]. Build them from 
             setIconDropdown(style.icon || 'fa-star');
             promptArea.val(style.prompt);
             deleteBtn.show();
-            jQuery('#pw_edit_timeskip').prop('checked', hasTimeSkipVariant(styleId));
         }
 
         flipper.addClass('flipped');
@@ -3190,7 +3469,6 @@ Suggest developments that [describe the kind of turn you want]. Build them from 
         // Read icon from our custom dropdown (hidden select is kept in sync)
         const icon = jQuery('#pw_edit_icon').val() || jQuery('#pw_icon_dropdown').data('value') || 'fa-star';
         const prompt = jQuery('#pw_edit_prompt').val().trim();
-        const timeSkipEnabled = jQuery('#pw_edit_timeskip').prop('checked');
 
         if (!currentEditStyle) return;
 
@@ -3210,7 +3488,6 @@ Suggest developments that [describe the kind of turn you want]. Build them from 
                 delete settings.builtin_icon_customizations[currentEditStyle.id];
             }
 
-            setTimeSkipVariant(currentEditStyle.id, timeSkipEnabled);
             saveSettings();
             showToast('Built-in style customized!');
         } else {
@@ -3231,7 +3508,6 @@ Suggest developments that [describe the kind of turn you want]. Build them from 
             }
 
             delete promptCache[id];
-            setTimeSkipVariant(id, timeSkipEnabled);
             saveSettings();
             showToast('Style saved!');
         }
@@ -3242,15 +3518,8 @@ Suggest developments that [describe the kind of turn you want]. Build them from 
         currentEditStyle = null;
     }
 
-    function setTimeSkipVariant(styleId, enabled) {
-        const ids = (settings.time_skip_styles || []).filter(id => id !== styleId);
-        if (enabled) ids.push(styleId);
-        settings.time_skip_styles = ids;
-    }
-
     function deleteStyle(styleId) {
         settings.custom_styles = settings.custom_styles.filter(s => s.id !== styleId);
-        setTimeSkipVariant(styleId, false);
         delete promptCache[styleId];
         delete cachedSuggestions[styleId];
         delete cachedSuggestions[getSuggestionCacheKey(styleId, true)];
@@ -3312,6 +3581,7 @@ Suggest developments that [describe the kind of turn you want]. Build them from 
         general: { name: 'General', icon: 'fa-compass' },
         twist: { name: 'Plot Twist', icon: 'fa-shuffle' },
         explicit: { name: 'Explicit', icon: 'fa-fire', nsfw: true },
+        hentai: { name: 'Hentai', icon: 'fa-fire-flame-curved', nsfw: true },
     };
 
     const PREMISE_STYLE_GUIDES = {
@@ -3350,6 +3620,9 @@ A threat with a deadline. {{char}} is outmatched and missing information the opp
 
         explicit: `STYLE: Explicit (NSFW)
 Sexual content is the point of this premise, and it should be frank about the erotic dynamic. Desire is the conflict, never the goal: "they want to sleep together" is used up after one scene. Give the characters an outside reason that keeps them close (a job, an arrangement, a shared space, a bet, a debt) and a reason the desire is costly, forbidden, or bound by rules (a rivalry, a power imbalance, a secret, the terms of the arrangement). The engine is what keeps creating new erotic situations and pushing the dynamic further over many scenes. All characters are adults.`,
+
+        hentai: `STYLE: Hentai (Fantastical Explicit NSFW)
+Fantastical, anime/hentai-logic erotica is the point of this premise. Embrace heightened, stylized, shameless setups that playfully bend realism: a magical curse, enchanted artifact, supernatural bargain, absurd institutional rule, bizarre sci-fi device, or exaggerated physical condition that keeps forcing outrageous erotic situations. Even with wild anime-erotica logic, build a strong recurring engine (a curse whose conditions keep triggering, a magical contract with escalating terms, an unnatural aura or stamina effect, rival magical factions) so the premise sustains many escalating scenes rather than burning out in one. All characters are consenting adults.`,
     };
 
     let premiseModal = null;
@@ -3362,7 +3635,10 @@ Sexual content is the point of this premise, and it should be frank about the er
         const add = (id, name, icon) => options.push({ id, name, icon });
         add('general', PREMISE_STYLES.general.name, PREMISE_STYLES.general.icon);
         add('twist', PREMISE_STYLES.twist.name, allCategories.twist?.icon || PREMISE_STYLES.twist.icon);
-        if (settings.show_explicit) add('explicit', PREMISE_STYLES.explicit.name, allCategories.explicit?.icon || PREMISE_STYLES.explicit.icon);
+        if (settings.show_explicit) {
+            add('explicit', PREMISE_STYLES.explicit.name, allCategories.explicit?.icon || PREMISE_STYLES.explicit.icon);
+            add('hentai', PREMISE_STYLES.hentai.name, allCategories.hentai?.icon || PREMISE_STYLES.hentai.icon);
+        }
         Object.entries(GENRE_CATEGORIES)
             .sort((a, b) => a[1].name.localeCompare(b[1].name))
             .forEach(([id, cat]) => add(id, cat.name, allCategories[id]?.icon || cat.icon));
@@ -4068,7 +4344,8 @@ Put a line containing only --- between premises. No numbering, markdown, preambl
         if (!storyContext) throw new Error('No active conversation found. Start a chat first.');
 
         const stylePrompt = await loadPrompt(category);
-        const systemPrompt = buildSurpriseSystemPrompt(stylePrompt, storyContext);
+        const relaxGrounding = !!getAllCategories()[category]?.relaxGrounding;
+        const systemPrompt = buildSurpriseSystemPrompt(stylePrompt, storyContext, { relaxGrounding });
         const userPrompt = `[STORY CONTEXT]\n${buildContextBlock(storyContext)}\n\n[TASK]\nWrite the single hidden [System Note: ...] now.`;
         const maxTokens = settings.reasoning_mode ? Math.max(settings.max_output_tokens || 8192, 1024) : 400;
 
@@ -4572,6 +4849,7 @@ Put a line containing only --- between premises. No numbering, markdown, preambl
             saveSettings();
             syncSettingsToModal();
             createActionBar();
+            refreshPremiseModalOptions();
         });
 
 
@@ -4758,7 +5036,6 @@ Put a line containing only --- between premises. No numbering, markdown, preambl
 
     // Named handlers for cleanup
     const handleChatChanged = () => {
-        timeSkipMode = false;
         cachedSuggestions = {};
         cachedChatId = null;
         for (const s of activeSurprises) {
